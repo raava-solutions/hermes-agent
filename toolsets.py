@@ -375,6 +375,24 @@ TOOLSETS = {
         "includes": []
     },
 
+    # Fleet API MCP toolset — tools are discovered at runtime from the
+    # monolith-fleet MCP server configured in mcp_servers. The toolset
+    # entry exists so the provision-time config can list
+    #   toolsets: [hermes-cli, fleet-api-mcp]
+    # and Hermes includes the MCP server in its tool resolution.
+    # If the MCP server is not configured or unreachable, this toolset
+    # resolves to zero tools with no error — graceful degradation.
+    "fleet-api-mcp": {
+        "description": (
+            "Monolith Fleet API MCP server — fleet status, agents, containers, "
+            "runtime config, change requests, provisioning, and audit. Tools "
+            "are discovered at runtime from the configured MCP server. If the "
+            "server is not reachable, this toolset resolves to zero tools."
+        ),
+        "tools": [],
+        "includes": []
+    },
+
     "hermes-cron": {
         # Mirrors hermes-cli so cron's "default" toolset is the same set of
         # core tools users see interactively — then `hermes tools` filters

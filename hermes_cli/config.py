@@ -4056,6 +4056,23 @@ def load_config() -> Dict[str, Any]:
             except Exception as e:
                 print(f"Warning: Failed to load config: {e}")
 
+        # Fleet operator overlay: if FLEET_OPERATOR_MODE is set, deep-merge
+        # the fleet-operator.yaml overlay on top of the resolved config.
+        # The overlay lives alongside config.yaml in the hermes home dir.
+        # If the overlay file is missing, this is a no-op — graceful skip.
+        if os.environ.get("FLEET_OPERATOR_MODE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            try:
+                overlay_path = config_path.parent / "fleet-operator.yaml"
+                if overlay_path.is_file():
+                    with open(overlay_path, encoding="utf-8") as f:
+                        overlay_config = yaml.safe_load(f) or {}
+                    config = _deep_merge(config, overlay_config)
+                    logger.info("Fleet operator overlay applied from %s", overlay_path)
+            except Exception as e:
+                logger.warning("Failed to load fleet-operator overlay: %s", e)
+
         normalized = _normalize_root_model_keys(_normalize_max_turns_config(config))
         expanded = _expand_env_vars(normalized)
         _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)

@@ -987,3 +987,40 @@ not the specific names.
 
 Reviewers should reject new change-detector tests; authors should convert
 them into invariants before re-requesting review.
+
+## Raava Fleet Operator Fork Notes
+
+This is a fork of `NousResearch/hermes-agent` maintained by Raava Solutions.
+
+### What we changed
+
+All changes are **additive defaults**. Nothing is removed or disabled from upstream.
+
+1. `toolsets.py` — added `fleet-api-mcp` toolset entry. Empty shell; tools are
+   discovered at runtime from the configured MCP server. If the server is not
+   reachable, the toolset resolves to zero tools with no error.
+2. `hermes_cli/config.py` — added fleet-operator overlay loading. When
+   `FLEET_OPERATOR_MODE=1` is set, `~/.hermes/fleet-operator.yaml` is deep-merged
+   on top of the resolved config. Missing overlay file is a no-op.
+3. `configs/fleet-operator.yaml` — default config overlay for fleet-operator
+   mode. Sets toolsets, MCP server connection, scheduled automations, and
+   policy defaults. All values overridable at provision time.
+4. `configs/fleet-operator-soul.md` — default SOUL template for fleet-operator
+   agents. Contains the policy contract and required output shape. Rendered by
+   Jinja2 at provision time.
+
+### How to rebase on upstream
+
+```bash
+git fetch upstream
+git rebase upstream/main
+```
+
+Conflicts should be near-zero because our additions are isolated files and
+a small insertion in `hermes_cli/config.py` and `toolsets.py`.
+
+### Branch strategy
+
+- `main` — tracks upstream `main` exactly. Never commit here.
+- `raava-fleet-operator` — our additive changes. All Raava commits land here.
+- Tags like `raava-fleet-operator-v1` — pinned refs for Fleet API templates.

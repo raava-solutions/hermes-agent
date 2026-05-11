@@ -1,0 +1,63 @@
+# Fleet Operator config overlay for Hermes Agent
+#
+# Loaded when FLEET_OPERATOR_MODE=1 is set in the environment.
+# All values here are defaults — the provision-time config.yaml takes precedence.
+# This file is merged on top of the base Hermes config, not a replacement.
+
+model:
+  provider: openrouter
+  default: google/gemini-3-flash-preview
+
+toolsets:
+  - hermes-cli
+  - fleet-api-mcp
+
+agent:
+  max_turns: 60
+
+terminal:
+  backend: local
+  cwd: /home/agent/workspace
+  timeout: 180
+
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  memory_char_limit: 2200
+  user_char_limit: 1375
+
+compression:
+  enabled: true
+  threshold: 0.5
+  summary_model: google/gemini-3-flash-preview
+  summary_provider: auto
+
+security:
+  redact_secrets: true
+  tirith_enabled: true
+
+# Fleet API MCP server connection.
+# The provision script writes ~/.hermes/mcp-servers/monolith-fleet.json
+# with the resolved URL and token. If that file doesn't exist, this
+# toolset is silently skipped — no breakage for non-fleet provisions.
+mcp_servers:
+  monolith-fleet:
+    enabled: true
+    url: "${FLEET_API_URL}"
+    headers:
+      Authorization: "Bearer ${FLEET_API_TOKEN}"
+
+# Scheduled automations — enabled by default for fleet health review.
+# Cron expressions are overridable at provision time.
+scheduled:
+  enabled: true
+
+# Fleet operator policy defaults.
+# These are read by the fleet-operator-soul.md template and by
+# the monolith-fleet CLI to set output format and write constraints.
+# Overridable via environment variables or provision-time config.
+fleet_operator:
+  output_format: "${FLEET_OPERATOR_OUTPUT_FORMAT:-toon}"
+  write_mode: "${FLEET_OPERATOR_WRITE_MODE:-proposal_only}"
+  require_evidence: true
+  require_policy_summary: true
