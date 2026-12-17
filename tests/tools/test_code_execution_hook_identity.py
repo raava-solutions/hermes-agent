@@ -55,6 +55,33 @@ def test_nested_call_in_a_local_cell_carries_the_outer_session_and_turn(tmp_path
     assert nested[0]["conversation_id"] == "conv-A"
 
 
+def test_nested_call_fires_post_tool_call_under_the_executor_suppression(tmp_path, hook_calls, monkeypatch):
+    """The sequential executor suppresses post_tool_call for the execute_code call it owns;
+    the cell inherits that context, but a nested call is its own call — its pre hook already
+    fires, so its post hook must fire too or every nested call is an open observer span."""
+    from hermes_cli import lifecycle
+    from tools import calls as call_path
+
+    target = tmp_path / "note.txt"
+    target.write_text("hello\n", encoding="utf-8")
+    posts = []
+    monkeypatch.setattr(lifecycle, "has_hook", lambda name: True)
+    monkeypatch.setattr(
+        lifecycle, "invoke_hook",
+        lambda name, **kw: posts.append((kw.get("tool_name"), kw.get("tool_call_id"))) or []
+        if name == "post_tool_call" else [])
+
+    code = f"from hermes_tools import read_file\nprint(read_file({str(target)!r})['content'])"
+    with call_path.suppress_post_tool_call_hook():
+        result = json.loads(handle_function_call(
+            "execute_code", {"code": code}, task_id="task-A", session_id="sess-A", turn_id="turn-A",
+            conversation_id="conv-A", tool_call_id="call-A",
+            enabled_tools=["execute_code", "read_file"]))
+
+    assert result["status"] == "success", result
+    assert ("read_file", "") in posts
+
+
 def test_nested_call_over_the_remote_rpc_dispatch_carries_the_outer_session_and_turn(tmp_path, hook_calls):
     target = tmp_path / "note.txt"
     target.write_text("hello\n", encoding="utf-8")

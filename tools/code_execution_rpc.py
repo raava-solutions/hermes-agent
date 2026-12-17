@@ -32,7 +32,11 @@ def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str, **ident
     # health: allow PLC0415 -- tools.calls triggers discovery of code_execution_tool, which imports this module.
     from tools import calls as tool_calls
 
-    with programmatic_file_read():
+    # The outer executor suppresses the post hook for the execute_code call it owns, and the
+    # cell inherits that context (CellAuthority copies it at cell start). A nested call is its
+    # own call — its pre hook already fires — so re-enable the post hook or observers see a
+    # pre with no post and an open trace span.
+    with programmatic_file_read(), tool_calls.suppress_post_tool_call_hook(False):
         result = tool_calls.handle_function_call(tool_name, tool_args, task_id=task_id, **identity)
     note_nested_tool_call(tool_name, tool_args, task_id, result)
     return result
