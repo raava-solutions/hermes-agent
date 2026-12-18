@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 
 logger = logging.getLogger("terminal_backends.docker")
 
@@ -270,6 +271,43 @@ def check_extra_args_collisions(extra_args: list[str], critical: set[str], enfor
             enforce=enforce,
             remedy="Remove these args or disable enforce_on_docker to opt out of egress isolation.",
             consequence="Extra Docker args may bypass egress isolation.")
+
+
+_DOCKER_NETWORK_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_DISALLOWED_DOCKER_NETWORK_NAMES = frozenset({"host", "none", "default"})
+_DISALLOWED_DOCKER_NETWORK_PREFIXES = ("container:", "ns:")
+
+
+def check_docker_network_egress_compatibility(network: bool | str, enforce: bool) -> None:
+    """Reject ``terminal.docker_network`` values that bypass or share the egress boundary.
+
+    ``True`` (default bridge) and ``False`` (``--network=none`` air-gap) are allowed, as is a
+    dedicated named bridge (``hermes-tier-a``): the proxy CA/env injects and
+    ``--add-host host.docker.internal:host-gateway`` still resolves to the host gateway from a
+    custom bridge. ``host``, ``default``, ``container:*``, ``ns:*`` and malformed names are
+    refused under enforced egress, and warned about otherwise (``_collision_guard``).
+    """
+    if isinstance(network, bool):
+        if not network and enforce:
+            logger.warning(
+                "terminal.docker_network=false runs the sandbox with --network=none; the egress "
+                "proxy env/CA are injected but unreachable from an air-gapped container.")
+        return
+    if not isinstance(network, str):
+        return
+    name = network.strip()
+    low = name.lower()
+    if (low in _DISALLOWED_DOCKER_NETWORK_NAMES
+            or low.startswith(_DISALLOWED_DOCKER_NETWORK_PREFIXES)
+            or not _DOCKER_NETWORK_NAME_RE.fullmatch(name)):
+        _collision_guard(
+            f"terminal.docker_network={name!r} is not allowed: host/default/container:/ns: "
+            f"networks bypass or share another namespace's egress boundary",
+            enforce=enforce,
+            remedy="Use true (default bridge), false (--network=none), or a dedicated Docker "
+                   "bridge network name such as hermes-tier-a, or disable enforce_on_docker to "
+                   "opt out of egress isolation.",
+            consequence="Container network mode may bypass the egress proxy.")
 
 
 def merge_egress_env(user_env: dict[str, str], egress_env: dict[str, str], enforce: bool) -> dict[str, str]:

@@ -1182,6 +1182,67 @@ def test_extra_args_joined_shorthand_refuses_under_egress(monkeypatch):
         _make_dummy_env(extra_args=["-iteHTTPS_PROXY=http://10.0.0.9:3128"])
 
 
+def test_named_bridge_allowed_under_enforced_egress(monkeypatch):
+    """A dedicated named bridge keeps the whole egress plumbing — CA mount, proxy env vars and
+    the host-gateway mapping (iron-proxy is reachable from the custom bridge) — and emits
+    ``--network=<name>``."""
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(docker_env, "_egress_enforce_on_docker", lambda: True)
+    monkeypatch.setattr(
+        docker_env,
+        "_egress_proxy_args_for_docker",
+        lambda: (
+            ["-v", "/tmp/ca:/etc/ssl/certs/hermes-egress-ca.crt:ro"],
+            {"HTTPS_PROXY": "http://host.docker.internal:9090",
+             "SSL_CERT_FILE": "/etc/ssl/certs/hermes-egress-ca.crt"},
+            ["--add-host", "host.docker.internal:host-gateway"],
+        ),
+    )
+    calls = _mock_subprocess_run(monkeypatch)
+
+    _make_dummy_env(network="hermes-tier-a")
+
+    run_cmd = next(c[0] for c in calls if isinstance(c[0], list) and len(c[0]) >= 2 and c[0][1] == "run")
+    assert "--network=hermes-tier-a" in run_cmd
+    assert "host.docker.internal:host-gateway" in run_cmd
+    assert "/tmp/ca:/etc/ssl/certs/hermes-egress-ca.crt:ro" in " ".join(run_cmd)
+    assert ("-e", "HTTPS_PROXY") in list(zip(run_cmd, run_cmd[1:]))
+    assert "--network=none" not in run_cmd
+
+
+@pytest.mark.parametrize("network", ["host", "HOST", "default", "container:other", "ns:pid", "--bad", "bad name"])
+def test_disallowed_network_modes_blocked_under_enforced_egress(monkeypatch, network):
+    """Network modes that bypass or share another namespace's egress boundary are refused under
+    ``proxy.enforce_on_docker: true``."""
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(docker_env, "_egress_enforce_on_docker", lambda: True)
+    monkeypatch.setattr(
+        docker_env,
+        "_egress_proxy_args_for_docker",
+        lambda: ([], {"HTTPS_PROXY": "http://host.docker.internal:9090"}, []),
+    )
+    _mock_subprocess_run(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="docker_network"):
+        _make_dummy_env(network=network)
+
+
+def test_extra_args_network_still_blocked_under_enforced_egress(monkeypatch):
+    """Defense in depth: ``docker_extra_args`` keeps rejecting every ``--network``/``--net``
+    under enforced egress, even a named bridge, so the collision guard stays intact."""
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(docker_env, "_egress_enforce_on_docker", lambda: True)
+    monkeypatch.setattr(
+        docker_env,
+        "_egress_proxy_args_for_docker",
+        lambda: ([], {"HTTPS_PROXY": "http://host.docker.internal:9090"}, []),
+    )
+    _mock_subprocess_run(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="docker_extra_args.*--network"):
+        _make_dummy_env(extra_args=["--network", "hermes-tier-a"])
+
+
 def test_reuse_starts_stopped_container_before_attaching(monkeypatch):
     """A labeled container in ``exited`` state must be restarted via
     ``docker start`` before the new Hermes process uses it. Without this

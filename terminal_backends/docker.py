@@ -29,9 +29,10 @@ from terminal_backends.config import (
 )
 from terminal_backends.environment_output import _popen_bash
 from terminal_backends.docker_egress import (
-    _EGRESS_LABEL_KEY, _critical_egress_env_names, _egress_enforce_on_docker, _egress_proxy_args_for_docker,
-    _egress_reuse_fingerprint, check_docker_env_collisions, check_extra_args_collisions,
-    check_forward_env_collisions, merge_egress_env,
+    _DOCKER_NETWORK_NAME_RE, _EGRESS_LABEL_KEY, _critical_egress_env_names, _egress_enforce_on_docker,
+    _egress_proxy_args_for_docker, _egress_reuse_fingerprint, check_docker_env_collisions,
+    check_docker_network_egress_compatibility, check_extra_args_collisions, check_forward_env_collisions,
+    merge_egress_env,
 )
 from terminal_backends.docker_ownership import (
     hand_back_sandbox_files, reclaim_sandbox_files, strip_sandbox_privileges)
@@ -385,6 +386,33 @@ def _extra_args_set_shm_size(extra_args: list) -> bool:
 _NETWORK_FLAGS = ("--network", "--net")
 
 
+def _normalize_docker_network(network: bool | str) -> bool | str:
+    """Normalize ``terminal.docker_network`` to ``bool`` (default bridge / air-gap) or a
+    stripped, syntax-checked bridge network name (``hermes-tier-a``).
+
+    Malformed names raise rather than reaching ``docker run`` as a broken ``--network`` flag
+    (Docker rejects them with exit 125 or, worse, a surprising mode). Security policy on the
+    remaining names (``host``, ``default``, ``container:*``, ``ns:*``) lives in
+    ``check_docker_network_egress_compatibility`` because it depends on ``enforce_on_docker``.
+    """
+    if isinstance(network, bool):
+        return network
+    if not isinstance(network, str):
+        raise RuntimeError(
+            f"terminal.docker_network must be true, false, or a Docker network name; got {network!r}.")
+    val = network.strip()
+    low = val.lower()
+    if not val or low in {"true", "1", "yes", "on"}:
+        return True
+    if low in {"false", "0", "no", "off", "none"}:
+        return False
+    if not _DOCKER_NETWORK_NAME_RE.fullmatch(val):
+        raise RuntimeError(
+            f"terminal.docker_network={network!r} is not a valid Docker network name "
+            f"(expected [a-zA-Z0-9][a-zA-Z0-9_.-]*).")
+    return val
+
+
 def _extra_args_network_mode(extra_args: list) -> Optional[str]:
     """Network mode requested by ``docker_extra_args`` (``--network none`` / ``--network=none`` /
     ``--net``), or None when the operator set no network flag. Docker rejects a repeated
@@ -687,7 +715,7 @@ class DockerEnvironment(BaseEnvironment):
         volumes: list | None = None,
         forward_env: list[str] | None = None,
         env: dict | None = None,
-        network: bool = True,
+        network: bool | str = True,
         host_cwd: Optional[str] = None,
         auto_mount_cwd: bool = False,
         run_as_host_user: bool = False,
@@ -697,6 +725,7 @@ class DockerEnvironment(BaseEnvironment):
         shared_container_key: str = "",
         snap_compat: bool = False,
         image_pinned: bool = False):
+        network = _normalize_docker_network(network)
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
@@ -733,7 +762,7 @@ class DockerEnvironment(BaseEnvironment):
             self.cwd = mount
         volume_args.extend(_readonly_skill_mount_args())
         egress_label, egress_volume_args, egress_host_args, env_args, validated_extra = (
-            self._egress_and_env_args(extra_args))
+            self._egress_and_env_args(extra_args, network))
         volume_args.extend(egress_volume_args)
         user_args = _host_user_args(run_as_host_user)
 
@@ -804,7 +833,7 @@ class DockerEnvironment(BaseEnvironment):
         self.init_session()
 
     # --- __init__ helpers ---
-    def _egress_and_env_args(self, extra_args) -> tuple[str, list[str], list[str], list[str], list[str]]:
+    def _egress_and_env_args(self, extra_args, network: bool | str = True) -> tuple[str, list[str], list[str], list[str], list[str]]:
         """Egress credential-injection proxy plumbing (CA mount + HTTPS_PROXY/CA-bundle env so
         outbound traffic routes through the host-side proxy and the sandbox receives proxy tokens
         instead of real API keys), merged with docker_env into name-only ``-e`` args, plus the
@@ -829,6 +858,7 @@ class DockerEnvironment(BaseEnvironment):
                 continue
             validated_extra.append(arg)
         if egress_env_overrides:
+            check_docker_network_egress_compatibility(network, enforce_egress)
             check_extra_args_collisions(validated_extra, critical_egress_names, enforce_egress)
         return egress_label, egress_volume_args, egress_host_args, _name_only_env_args(merged_env), validated_extra
 
@@ -866,6 +896,18 @@ class DockerEnvironment(BaseEnvironment):
                     f"requests --network={extra_network!r}. Remove the --network entry from "
                     f"docker_extra_args, or set docker_network: true to opt into that network.")
             # extra_network == "none": same intent stated twice; the extra arg carries it once.
+        elif isinstance(network, str):
+            extra_network = _extra_args_network_mode(extra_args)
+            if extra_network is None:
+                args.append(f"--network={network}")
+            elif extra_network != network:
+                # Same contradiction as above, named-bridge edition: the reuse guard
+                # (NetworkMode == network) would churn a container built from the extra arg.
+                raise RuntimeError(
+                    f"terminal.docker_network is {network!r} but terminal.docker_extra_args "
+                    f"requests --network={extra_network!r}. Remove the --network entry from "
+                    f"docker_extra_args, or set docker_network to match it.")
+            # extra_network == network: same intent stated twice; the extra arg carries it once.
         return args
 
     def _mount_args(self, volumes, host_cwd, auto_mount_cwd, task_id) -> tuple[list[str], list[str]]:
@@ -946,12 +988,15 @@ class DockerEnvironment(BaseEnvironment):
             logger.debug("Skipping docker cwd mount: /workspace already mounted by user config")
         return volume_args, writable_args
 
-    def _attach_existing_container(self, task_label, profile_name, egress_label, network: bool) -> bool:
+    def _attach_existing_container(self, task_label, profile_name, egress_label, network: bool | str) -> bool:
         """Attach to a prior process's labeled container ("ONE long-lived container shared
         across sessions"; opt out via ``docker_persist_across_processes: false``).
-        Network guard is lockdown-only: a bridge container under ``docker_network: false``
-        is removed and recreated, but a ``none`` container under default config is kept so
-        ``--network=none`` in extra args doesn't churn containers every startup."""
+        Network guard is lockdown- and named-bridge-only: a container whose NetworkMode is not
+        ``none`` under ``docker_network: false``, or not the configured named bridge under
+        ``docker_network: hermes-tier-a``, is removed and recreated — an existing container left
+        on docker0 (or the other tier's bridge) must never be reused. A ``none`` container under
+        default config is kept so ``--network=none`` in extra args doesn't churn containers every
+        startup."""
         existing = self._find_reusable_container(task_label, profile_name, egress_label)
         if existing is None:
             return False
@@ -998,6 +1043,18 @@ class DockerEnvironment(BaseEnvironment):
                     "docker_network=false requests an air-gapped "
                     "container — removing it and starting fresh (task=%s, profile=%s).",
                     container_id[:12], actual_mode or "unknown", task_label, profile_name)
+                try:
+                    run_capture([self._docker_exe, "rm", "-f", "-v", container_id], timeout=30)
+                except (subprocess.TimeoutExpired, OSError) as e:
+                    logger.warning("Failed to remove mismatched container %s: %s", container_id[:12], e)
+                return False
+        elif isinstance(network, str):
+            actual_mode = self._container_network_mode(container_id)
+            if actual_mode != network:
+                logger.warning(
+                    "Existing container %s has NetworkMode=%s but docker_network=%s requests that "
+                    "named bridge — removing it and starting fresh (task=%s, profile=%s).",
+                    container_id[:12], actual_mode or "unknown", network, task_label, profile_name)
                 try:
                     run_capture([self._docker_exe, "rm", "-f", "-v", container_id], timeout=30)
                 except (subprocess.TimeoutExpired, OSError) as e:

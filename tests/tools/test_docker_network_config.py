@@ -63,7 +63,7 @@ def test_every_sandbox_creator_passes_the_full_container_config(monkeypatch):
 
 
 def _reuse_guard_harness(
-    monkeypatch, *, existing_mode: str, network: bool, extra_args=None, existing_image: str = "python:3.11",
+    monkeypatch, *, existing_mode: str, network: bool | str, extra_args=None, existing_image: str = "python:3.11",
     image_pinned: bool = False, image_pullable: bool = True,
 ):
     """Drive DockerEnvironment through the cross-process reuse path with a
@@ -228,3 +228,99 @@ def test_pin_verdict_reaches_docker_environment_through_the_terminal_tool(monkey
         cc = _container_config_from_config(tt._get_env_config())
         _build_docker_env(image="x", cwd="/root", timeout=5, cc=cc, task_id="default", host_cwd=None)
         assert seen["image_pinned"] is (pinned == "1")
+
+
+def test_terminal_env_config_reads_named_docker_network(monkeypatch):
+    """TERMINAL_DOCKER_NETWORK accepts a named bridge verbatim, alongside the boolean spellings."""
+    for raw, expected in (("hermes-tier-a", "hermes-tier-a"), ("false", False), ("true", True),
+                          ("none", False), ("0", False), ("no", False), ("", True)):
+        monkeypatch.setenv("TERMINAL_DOCKER_NETWORK", raw)
+
+        config = terminal_tool._get_env_config()
+
+        assert config["docker_network"] == expected, raw
+        assert type(config["docker_network"]) is type(expected), raw
+
+
+def test_every_sandbox_creator_propagates_named_docker_network(monkeypatch):
+    """The terminal tool, execute_code and the prompt backend-probe must all hand the named
+    bridge through ``_create_environment`` — a creator that loses it silently puts the sandbox
+    back on docker0."""
+    from agent import prompt_builder
+    from tools import code_execution_tool
+    from terminal_backends import backends
+
+    config = {"env_type": "docker", "cwd": "/root", "timeout": 60, "docker_network": "hermes-tier-a",
+              "docker_extra_args": [], "docker_forward_env": [], "docker_env": {},
+              "docker_image": "debian:bookworm-slim"}
+    expected = backends._container_config_from_config(config)
+    seen: list = []
+
+    class _Env:
+        cwd = "/root"
+
+        def execute(self, *a, **k):
+            return {"output": "", "returncode": 0}
+
+        def cleanup(self, **k):
+            pass
+
+    def _fake_create(**kwargs):
+        seen.append(kwargs["container_config"])
+        return _Env()
+
+    monkeypatch.setattr(backends, "_create_environment", _fake_create)
+    monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: config)
+    monkeypatch.setattr(terminal_tool, "_select_image", lambda *a, **k: "img")
+    monkeypatch.setattr(terminal_tool, "_resolve_task_host_cwd", lambda *a, **k: None)
+    monkeypatch.setattr(terminal_tool, "_start_cleanup_thread", lambda: None)
+    monkeypatch.setattr(terminal_tool, "_task_env_overrides", {})
+    monkeypatch.setattr(terminal_tool, "_active_environments", {})
+
+    prompt_builder._run_backend_probe("docker", terminal_tool)
+    code_execution_tool._get_or_create_env("cc-task")
+
+    assert seen == [expected, expected]  # probe, then execute_code
+    assert expected["docker_network"] == "hermes-tier-a"
+
+
+def test_named_docker_network_emits_network_flag(monkeypatch):
+    """A named bridge must reach ``docker run`` as ``--network=<name>``."""
+    commands = _reuse_guard_harness(monkeypatch, existing_mode="bridge", network="hermes-tier-a")
+
+    run_cmd = next(cmd for cmd in commands if len(cmd) > 2 and cmd[1:3] == ["run", "-d"])
+    assert "--network=hermes-tier-a" in run_cmd
+    assert not [a for a in run_cmd if a == "--network=none"]
+
+
+def test_reuse_recreates_container_on_named_network_mismatch(monkeypatch, caplog):
+    """A container left on docker0 or the other tier's bridge must never be reused: it is
+    removed and recreated on the configured named bridge."""
+    import logging
+    with caplog.at_level(logging.WARNING, logger=docker_env.logger.name):
+        for existing_mode in ("bridge", "hermes-tier-b"):
+            commands = _reuse_guard_harness(monkeypatch, existing_mode=existing_mode,
+                                            network="hermes-tier-a")
+
+            assert any(cmd[1:3] == ["rm", "-f"] for cmd in commands), existing_mode
+            run_cmd = next(cmd for cmd in commands if len(cmd) > 2 and cmd[1:3] == ["run", "-d"])
+            assert "--network=hermes-tier-a" in run_cmd, existing_mode
+    assert "hermes-tier-a" in caplog.text and "NetworkMode" in caplog.text
+
+
+def test_reuse_keeps_container_matching_named_network(monkeypatch):
+    """A container already on the configured named bridge is reused as-is."""
+    commands = _reuse_guard_harness(monkeypatch, existing_mode="hermes-tier-a", network="hermes-tier-a")
+
+    assert not any(cmd[1] == "rm" for cmd in commands)
+    assert not any(cmd[1] == "run" for cmd in commands), "matching named-bridge container must be reused"
+
+
+def test_named_network_contradiction_with_extra_args_fails_closed(monkeypatch):
+    """docker_network=hermes-tier-a plus ``--network=hermes-tier-b`` in extra args is
+    contradictory: fail loudly, naming both keys."""
+    import pytest
+
+    with pytest.raises(RuntimeError, match="docker_network"):
+        _reuse_guard_harness(monkeypatch, existing_mode="hermes-tier-a", network="hermes-tier-a",
+                             extra_args=["--network=hermes-tier-b"])

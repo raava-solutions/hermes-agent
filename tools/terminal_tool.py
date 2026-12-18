@@ -925,6 +925,18 @@ def _resolve_config_cwd(env_type: str, mount_docker_cwd: bool) -> tuple:
     return cwd, host_cwd
 
 
+def _parse_docker_network(raw: str) -> bool | str:
+    """Parse ``TERMINAL_DOCKER_NETWORK``: truthy -> default bridge, falsy -> ``--network=none``,
+    any other non-empty value -> named Docker bridge network verbatim (e.g. ``hermes-tier-a``)."""
+    val = (raw or "").strip()
+    low = val.lower()
+    if not low or low in {"true", "1", "yes", "on"}:
+        return True
+    if low in {"false", "0", "no", "off", "none"}:
+        return False
+    return val
+
+
 def _get_env_config() -> dict[str, Any]:
     """Resolve the terminal configuration dict from TERMINAL_* env vars."""
     from hermes_cli.config_defaults import DEFAULT_SANDBOX_IMAGE as default_image
@@ -988,7 +1000,7 @@ def _get_env_config() -> dict[str, Any]:
         "docker_env": docker_env,
         "docker_run_as_host_user": _tenv_bool("TERMINAL_DOCKER_RUN_AS_HOST_USER", "false"),
         "docker_snap_compat": _tenv_bool("TERMINAL_DOCKER_SNAP_COMPAT", "false"),
-        "docker_network": _tenv_bool("TERMINAL_DOCKER_NETWORK", "true"),
+        "docker_network": _parse_docker_network(_tenv("TERMINAL_DOCKER_NETWORK", "true")),
         "docker_extra_args": docker_extra_args,
         "docker_shm_size": docker_shm_size,
         # Cross-process reuse: attach to a labeled container at startup
